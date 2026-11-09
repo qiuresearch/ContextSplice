@@ -212,5 +212,6 @@ outputs
 .nextflow.*
 AmbiSplice/attic
 data/*/
-# data/*.*
+data/*.*
+data/*
 .vscode

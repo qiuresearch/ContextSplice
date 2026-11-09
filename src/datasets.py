@@ -444,7 +444,7 @@ class GeneSitesDataset(Dataset):
         if tissue_embedding_path:
             ilogger.info(f"Loading tissue embeddings from {tissue_embedding_path}...")
             self.tissue_embeddings = pd.read_csv(tissue_embedding_path, index_col=0)
-            self.tissue_embeddings.columns = [str(col).lower() for col in self.tissue_embeddings.columns]
+            self.tissue_embeddings.columns = [str(col).lower().replace(" ", "") for col in self.tissue_embeddings.columns]
 
             for t in self.tissue_types:
                 if t not in self.tissue_embeddings.columns:

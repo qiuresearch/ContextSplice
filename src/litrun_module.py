@@ -48,7 +48,7 @@ def peekaboo_epoch_metrics(epoch_metrics, prefix='', logger=None, logger_prefix=
     avg_metrics = {k: v / len(epoch_metrics) for k, v in avg_metrics.items()}
 
     for k, v in avg_metrics.items():
-        print(f"{k:>28}: {float(v):>9.4f}")
+        print(f"{k:>28}: {float(v):>11.6f}")
 
     if logger is not None:
         for metric_name, metric_val in avg_metrics.items():

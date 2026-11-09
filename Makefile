@@ -17,6 +17,7 @@ train_epoch_len=null
 val_epoch_len=null
 test_epoch_len=null
 predict_epoch_len=200000
+learning_rate=0.001
 tissue=blood
 
 train_batch_size=$(shell mem=$$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1); if [ "$${mem:-0}" -ge 16384 ] 2>/dev/null; then echo 96; else echo 64; fi)
@@ -24,24 +25,26 @@ val_batch_size=$(shell echo $$(( $(train_batch_size) * 2 )))
 wandb=online
 
 sbatch=false
-partition=small-gpu
+partition=gpu
+gres=gpu:v100:1
 time=7-00:00:00
 
 help: ## Display this help message
 	@echo "Usage: make <target>"
 	@echo
 	@echo "run.py options:"
-	@echo -e "  \033[36mtrain_epoch_len\033[0m=<train_epoch_len> (default: $(train_epoch))"
-	@echo -e "  \033[36mval_epoch_len\033[0m=<val_epoch_len> (default: $(val_epoch))"
-	@echo -e "  \033[36mtest_epoch_len\033[0m=<test_epoch_len> (default: $(test_epoch))"
-	@echo -e "  \033[36mpredict_epoch_len\033[0m=<predict_epoch_len> (default: $(predict_epoch))"
-	@echo -e "  \033[36mlr\033[0m=<learning_rate> (default: $(lr))"
+	@echo -e "  \033[36mtrain_epoch_len\033[0m=<train_epoch_len> (default: $(train_epoch_len))"
+	@echo -e "  \033[36mval_epoch_len\033[0m=<val_epoch_len> (default: $(val_epoch_len))"
+	@echo -e "  \033[36mtest_epoch_len\033[0m=<test_epoch_len> (default: $(test_epoch_len))"
+	@echo -e "  \033[36mpredict_epoch_len\033[0m=<predict_epoch_len> (default: $(predict_epoch_len))"
+	@echo -e "  \033[36mlr\033[0m=<learning_rate> (default: $(learning_rate))"
 	@echo -e "  \033[36mgpus\033[0m=<gpus> e.g., 0,1,2,3 (default: $(gpus))"
 	@echo -e "  \033[36mdebug\033[0m=<true/false> (default: $(debug))"
 	@echo
 	@echo "sbatch options:"
 	@echo -e "  \033[36msbatch\033[0m=<true/false> (default: $(sbatch))"
 	@echo -e "  \033[36mpartition\033[0m=<partition> (default: $(partition))"
+	@echo -e "  \033[36mgres\033[0m=<gres> (default: $(gres))"
 	@echo -e "  \033[36mtime\033[0m=<time> (default: $(time))"
 	@echo	
 	@echo "Available targets:"
@@ -54,7 +57,7 @@ sbatch_redirect: ## Redirect the action to sbatch instead of interactive running
 	@if [ "$(sbatch)" = "true" ] ; then \
 		sbatch_file=sbatch ; sbatch_cmds=(echo Starting...) ; \
 		for goal in $(MAKECMDGOALS) ; do sbatch_file=$${sbatch_file}_$${goal} ; sbatch_cmds+=(\; make $${goal} $${GOALOPT}) ; done ; \
-		sbatch_brew.sh -p $(partition) -t $(time) -o "$${sbatch_file}.sh" "$${sbatch_cmds[*]}" ; \
+		sbatch_brew.sh -p $(partition) -g $(gres) -t $(time) -o "$${sbatch_file}.sh" "$${sbatch_cmds[*]}" ; \
 		echo "Submitting via sbatch ..." ; \
 		sbatch "$${sbatch_file}.sh" ; \
 		exit 1 ; \
@@ -66,13 +69,62 @@ install: ## Install python dependencies under conda environment
 	conda activate $(CONDA_ENV_NAME)
 	# Install PyTorch with CUDA 12.8 support
 	# 	pip install torch==2.7.1 torchvision==0.22.0 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu128
+	# 	pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126
+
 	pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
-	pip install lightning
+	# 	pip install lightning
 	pip install lightning[extra]
 	conda install -c conda-forge pandas psutil numpy hydra-core omegaconf wandb gputil matplotlib beartype h5py pytables pyarrow -y
 	conda install mappy -c bioconda -y
 
-test_contextsplice_gtex11_monologs: ## Evaluate ContextSplice model trained on GTEx v11 GeneSite dataset
+
+train_contextsplice_gtex11_cv: sbatch_redirect ## Train ContextSplice with five-fold tissue CV on GTEx v11 GeneSite dataset
+	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel") #  "Bone Marrow"
+	tissues+=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues+=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	tissues+=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+
+	folds=("" "" "" "" "")
+	all_tissues=()
+	for ((i=0; i<$${#tissues[@]}; i++)) ; do
+		tissue=$${tissues[i],,}
+		tissue=$${tissue// /}
+		tissue=$${tissue//,/}
+		all_tissues+=("$${tissue}")
+		fold=$$((i % 5))
+		folds[$$fold]+="$${tissue},"
+	done
+
+	for ((fold=0; fold<5; fold++)) ; do
+		val_tissues=$${folds[$$fold]%,}
+		train_tissues=""
+		for ((i=0; i<$${#all_tissues[@]}; i++)) ; do
+			if (( i % 5 != fold )); then
+				train_tissues+="$${train_tissues:+,}$${all_tissues[i]}"
+			fi
+		done
+		fold_number=$$((fold + 1))
+
+		echo "Training fold $${fold_number} with train tissues: $${train_tissues[@]} and validation tissues: $${val_tissues}"
+
+		conda run --no-capture-output --name $(CONDA_ENV_NAME) \
+		python -u run.py stage=train gpus=[$(gpus)] \
+			run_name=contextsplice.gtex11.fold$${fold_number} \
+			model.type=contextsplicefilm \
+			model.state_dict_path=null \
+			dataset.type=genesites \
+			+dataset.tissue_types=[$${train_tissues}] \
+			+dataset.val_tissue_types=[$${val_tissues}] \
+			+dataset.tissue_embedding_path="data/gtex_v11/gene_logcpm_batcorrected_top128.csv" \
+			dataset.train_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
+			datamodule.train_batch_size=$(train_batch_size) \
+			datamodule.val_batch_size=$(val_batch_size) \
+			litrun.resume_from_ckpt=null \
+			debug=$(debug)
+	done
+
+
+test_contextsplice_gtex11_monologs: sbatch_redirect ## Evaluate ContextSplice model trained on GTEx v11 GeneSite dataset
 	ckpt_dir=checkpoints/contextsplice.gtex11.multi_2026-10-25_12-26-12_ig7wdjsk
 	ckpt_dir=checkpoints/contextsplice.gtex11.monologs_2026-10-28_16-07-05_92rs5jgh
 	ckpt_files=($$(ls $${ckpt_dir}/valoss*.ckpt))
@@ -96,7 +148,7 @@ test_contextsplice_gtex11_monologs: ## Evaluate ContextSplice model trained on G
 		wait
 	done
 
-train_contextsplice_gtex11_monologs: ## Train ContextSplice model on GTEx v11 GeneSite dataset
+train_contextsplice_gtex11_monologs: sbatch_redirect ## Train ContextSplice model on GTEx v11 GeneSite dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=contextsplice.gtex11.monologs \
@@ -111,7 +163,7 @@ train_contextsplice_gtex11_monologs: ## Train ContextSplice model on GTEx v11 Ge
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 
-test_contextsplice_gtex11_all: ## Evaluate ContextSplice model trained on GTEx v11 GeneSite dataset
+test_contextsplice_gtex11_all: sbatch_redirect ## Evaluate ContextSplice model trained on GTEx v11 GeneSite dataset
 	ckpt_dir=checkpoints/contextsplice.gtex11.multi_2026-10-25_12-26-12_ig7wdjsk
 	ckpt_files=($$(ls $${ckpt_dir}/valoss*.ckpt))
 	ckpt_path=$${ckpt_files[0]}
@@ -135,27 +187,11 @@ test_contextsplice_gtex11_all: ## Evaluate ContextSplice model trained on GTEx v
 	done
 
 
-train_contextsplice_gtex11_all: ## Train ContextSplice model on GTEx v11 GeneSite dataset
-	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
-	python -u run.py stage=train gpus=[$(gpus)] \
-		run_name=contextsplice.gtex11.monologs \
-		model.type=contextsplicefilm \
-		model.state_dict_path=null \
-		dataset.type=genesites \
-		dataset.train_path=data/gtex_v11/genesite_cls_psi.parquet \
-		+dataset.tissue_embedding_path="data/gtex_v11/gene_logcpm_batcorrected_top128.csv" \
-		+dataset.tissue_types=[Blood,Brain,Heart,Liver,Testis] \
-		datamodule.train_batch_size=$(train_batch_size) \
-		datamodule.val_batch_size=$(val_batch_size) \
-		litrun.resume_from_ckpt=null \
-		debug=$(debug)
-
-
-train_pangolinsolo_gtex11: ## Train PangolinSolo model on GTEx v11 GeneSite dataset
-	tissues=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
-	tissues=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+train_pangolinsolo_gtex11_monologs: sbatch_redirect ## Train PangolinSolo model on GTEx v11 GeneSite dataset
 	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel" "Bone Marrow")
 	tissues=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	tissues=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
 	for ((i=0; i<$${#tissues[@]}; i++)) ; do
 		tissue=$${tissues[i],,}
 		tissue=$${tissue// /}
@@ -178,7 +214,7 @@ train_pangolinsolo_gtex11: ## Train PangolinSolo model on GTEx v11 GeneSite data
 	done
 
 
-test_pangolinomni3_pangolinsolo123: ## Evaluate PangolinOmni3 model trained on PangolinSolo123 dataset
+test_pangolinomni3_pangolinsolo123: sbatch_redirect ## Evaluate PangolinOmni3 model trained on PangolinSolo123 dataset
 	ckpt_dir=checkpoints/pangolinomni3.pangolinsolo123_2025-11-11_00-04-02_97d417l3
 	ckpt_dir=checkpoints/pangolinomni3.pangolinsolo123_2025-11-19_20-34-04_pwa6rdke
 	ckpt_files=($$(ls $${ckpt_dir}/valoss*.ckpt))
@@ -204,7 +240,7 @@ test_pangolinomni3_pangolinsolo123: ## Evaluate PangolinOmni3 model trained on P
 		wait
 	done
 
-test_pangolinomni2_pangolinsolo123: ## Evaluate PangolinOmni2 model trained on PangolinSolo123 dataset
+test_pangolinomni2_pangolinsolo123: sbatch_redirect ## Evaluate PangolinOmni2 model trained on PangolinSolo123 dataset
 	ckpt_dir=checkpoints/pangolinomni2.pangolinsolo123_2025-10-27_07-27-47_933otwx4
 	ckpt_path="$${ckpt_dir}/best.ckpt"
 	tissues=(liver)
@@ -228,7 +264,7 @@ test_pangolinomni2_pangolinsolo123: ## Evaluate PangolinOmni2 model trained on P
 		wait
 	done
 
-test_pangolinomni_pangolinsolo123: ## Evaluate PangolinOmni model trained on PangolinSolo123 dataset
+test_pangolinomni_pangolinsolo123: sbatch_redirect ## Evaluate PangolinOmni model trained on PangolinSolo123 dataset
 	ckpt_dir=checkpoints/pangolinomni.pangolinsolo123_2025-10-21_23-25-37_bsi1y0zt
 	tissues=(liver)
 	tissues=("heart,liver,brain,testis")	
@@ -251,7 +287,7 @@ test_pangolinomni_pangolinsolo123: ## Evaluate PangolinOmni model trained on Pan
 		wait
 	done
 
-test_pangolinsolo_pangolinsolo4: ## Evaluate PangolinSolo model trained on PangolinSolo testis dataset (single tissue input and output)
+test_pangolinsolo_pangolinsolo4: sbatch_redirect ## Evaluate PangolinSolo model trained on PangolinSolo testis dataset (single tissue input and output)
 	ckpt_dir=checkpoints/pangolinsolo.pangolinsolo4_2025-10-27_16-15-32_8l8omvzn
 	ckpt_path="$${ckpt_dir}/best.ckpt"
 	tissues=(liver)
@@ -273,7 +309,7 @@ test_pangolinsolo_pangolinsolo4: ## Evaluate PangolinSolo model trained on Pango
 		wait
 	done
 
-test_pangolinsolo_pangolinsolo3: ## Evaluate PangolinSolo model trained on PangolinSolo testis dataset (single tissue input and output)
+test_pangolinsolo_pangolinsolo3: sbatch_redirect ## Evaluate PangolinSolo model trained on PangolinSolo testis dataset (single tissue input and output)
 	ckpt_dir=checkpoints/pangolinsolo.pangolinsolo3_2025-10-29_03-43-28_l9t6a1nc
 	ckpt_path="$${ckpt_dir}/best.ckpt"
 	tissues=(liver)
@@ -295,7 +331,7 @@ test_pangolinsolo_pangolinsolo3: ## Evaluate PangolinSolo model trained on Pango
 		wait
 	done
 
-test_pangolinsolo_pangolinsolo2: ## Evaluate PangolinSolo model trained on PangolinSolo liver dataset (single tissue input and output)
+test_pangolinsolo_pangolinsolo2: sbatch_redirect ## Evaluate PangolinSolo model trained on PangolinSolo liver dataset (single tissue input and output)
 	ckpt_dir=checkpoints/pangolinsolo.pangolinsolo2_2025-10-29_05-02-24_4wltwlym
 	ckpt_path="$${ckpt_dir}/best.ckpt"
 	tissues=(liver)
@@ -317,7 +353,7 @@ test_pangolinsolo_pangolinsolo2: ## Evaluate PangolinSolo model trained on Pango
 		wait
 	done
 
-test_pangolinsolo_pangolinsolo1: ## Evaluate PangolinSolo model trained on PangolinSolo heart dataset (single tissue input and output)
+test_pangolinsolo_pangolinsolo1: sbatch_redirect ## Evaluate PangolinSolo model trained on PangolinSolo heart dataset (single tissue input and output)
 # 	ckpt_dir=checkpoints/pangolinsolo_pangolin_2025-10-18_12-41-38_btn1jd24
 	ckpt_dir=checkpoints/pangolinsolo.pangolinsolo1_2025-10-25_11-46-07_cqw6jfnv
 	ckpt_path="$${ckpt_dir}/best.ckpt"
@@ -366,7 +402,7 @@ test_pangolinsolo_pangolinsolo1: ## Evaluate PangolinSolo model trained on Pango
 # 		done
 # 	done
 
-test_pangolinorig_ensemble_pangolin: ## Evaluate Pangolin original ensemble average
+test_pangolinorig_ensemble_pangolin: sbatch_redirect ## Evaluate Pangolin original ensemble average
 	# Run Pangolin model (final.modelnum.tissue.epoch) on Pangolin dataset
 	model_dir=benchmarks/pangolin_models
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
@@ -385,7 +421,7 @@ test_pangolinorig_ensemble_pangolin: ## Evaluate Pangolin original ensemble aver
 		+dataset.tissue_types=[heart,liver,brain,testis] \
 		debug=$(debug)
 
-test_pangolin_pangolin: ## Evaluate Pangolin model trained on Pangolin dataset (quad inputs and outputs)
+test_pangolin_pangolin: sbatch_redirect ## Evaluate Pangolin model trained on Pangolin dataset (quad inputs and outputs)
 	ckpt_dir="checkpoints/pangolin.pangolin_2025-10-21_22-16-17_mnsgbck4"
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=eval \
@@ -401,7 +437,7 @@ test_pangolin_pangolin: ## Evaluate Pangolin model trained on Pangolin dataset (
 		+dataset.tissue_types=[heart,liver,brain,testis] \
 		debug=$(debug)
 
-test_pangolinorig_pangolin: ## Evaluate Pangolin original model
+test_pangolinorig_pangolin: sbatch_redirect ## Evaluate Pangolin original model
 	# Run Pangolin model (final.modelnum.tissue.epoch) on Pangolin dataset
 	#	dataset.predict_path=data/pangolin/dataset_train_all.h5 \
 	models=(final.1.3.3 final.2.3.3 final.3.3.3 final.4.3.3 final.5.3.3 final.1.3.3.v2 final.2.3.3.v2 final.3.3.3.v2)
@@ -425,7 +461,7 @@ test_pangolinorig_pangolin: ## Evaluate Pangolin original model
 			debug=$(debug)
 	done
 
-train_pangolinsolo_pangolinsolo123: ## Train PangolinSolo model on PangolinSolo dataset
+train_pangolinsolo_pangolinsolo123: sbatch_redirect ## Train PangolinSolo model on PangolinSolo dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinsolo.pangolinsolo123 \
@@ -439,7 +475,7 @@ train_pangolinsolo_pangolinsolo123: ## Train PangolinSolo model on PangolinSolo 
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 
-train_pangolinsolo_pangolinsolo124: ## Train PangolinSolo model on PangolinSolo dataset
+train_pangolinsolo_pangolinsolo124: sbatch_redirect ## Train PangolinSolo model on PangolinSolo dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinsolo.pangolinsolo124 \
@@ -458,7 +494,7 @@ train_pangolinsolo_pangolinsolo124: ## Train PangolinSolo model on PangolinSolo 
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 
-train_pangolinsolo_pangolinsolo1: ## Train PangolinSolo model on PangolinSolo dataset
+train_pangolinsolo_pangolinsolo1: sbatch_redirect ## Train PangolinSolo model on PangolinSolo dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinsolo.pangolinsolo1 \
@@ -472,7 +508,7 @@ train_pangolinsolo_pangolinsolo1: ## Train PangolinSolo model on PangolinSolo da
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 
-train_pangolinsolo_pangolinsolo2: ## Train PangolinSolo model on PangolinSolo 2 dataset
+train_pangolinsolo_pangolinsolo2: sbatch_redirect ## Train PangolinSolo model on PangolinSolo 2 dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinsolo.pangolinsolo2 \
@@ -486,7 +522,7 @@ train_pangolinsolo_pangolinsolo2: ## Train PangolinSolo model on PangolinSolo 2 
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 
-train_pangolinsolo_pangolinsolo3: ## Train PangolinSolo model on PangolinSolo dataset
+train_pangolinsolo_pangolinsolo3: sbatch_redirect ## Train PangolinSolo model on PangolinSolo dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinsolo.pangolinsolo3 \
@@ -500,7 +536,7 @@ train_pangolinsolo_pangolinsolo3: ## Train PangolinSolo model on PangolinSolo da
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 
-train_pangolinsolo_pangolinsolo4: ## Train PangolinSolo model on PangolinSolo dataset
+train_pangolinsolo_pangolinsolo4: sbatch_redirect ## Train PangolinSolo model on PangolinSolo dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinsolo.pangolinsolo4 \
@@ -514,7 +550,7 @@ train_pangolinsolo_pangolinsolo4: ## Train PangolinSolo model on PangolinSolo da
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
 		
-train_pangolinomni_pangolinsolo123: ## Train PangolinOmni model on PangolinSolo dataset
+train_pangolinomni_pangolinsolo123: sbatch_redirect ## Train PangolinOmni model on PangolinSolo dataset
 	conda run --no-capture-output --name $(CONDA_ENV_NAME) \
 	python -u run.py stage=train gpus=[$(gpus)] \
 		run_name=pangolinomni.pangolinsolo123 \

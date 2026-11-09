@@ -139,7 +139,10 @@ def get_datasets(dataset_cfg: DictConfig):
         print(f"Test set size: {len(test_df)} with chroms: {test_df['chrom'].unique()}")
 
         train_set = datasets.GeneSitesDataset(train_df, epoch_length=dataset_cfg.train_epoch_length, summarize=True, **dataset_cfg)
-        val_set = datasets.GeneSitesDataset(val_df, epoch_length=dataset_cfg.val_epoch_length, summarize=False, **dataset_cfg)
+        val_dataset_cfg = dict(dataset_cfg)
+        if dataset_cfg.get('val_tissue_types') is not None:
+            val_dataset_cfg['tissue_types'] = dataset_cfg.val_tissue_types
+        val_set = datasets.GeneSitesDataset(val_df, epoch_length=dataset_cfg.val_epoch_length, summarize=False, **val_dataset_cfg)
         if training and dataset_cfg.test_path:
             predict_set = datasets.GeneSitesDataset(dataset_cfg.test_path, epoch_length=dataset_cfg.test_epoch_length, summarize=False, **dataset_cfg)
         elif training and len(test_df) > 0:
