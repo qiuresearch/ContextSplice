@@ -83,7 +83,11 @@ def has_wandb_connectivity(host="api.wandb.ai", port=443, timeout=2.0):
 
 def get_pylogger(name=__name__) -> logging.Logger:
     """Initializes multi-GPU-friendly python command line logger."""
-
+    
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(filename)s:%(lineno)d %(funcName)s: %(message)s",
+    )
     logger = logging.getLogger(name)
     try: 
         # this ensures all logging levels get marked with the rank zero decorator
@@ -143,19 +147,23 @@ def to_yaml(in_data, yaml_path=None):
     return yaml_data
 
 
-def concat_dicts_outputs(epoch_outputs):
+def concat_dicts_outputs(epoch_outputs, exclude_keys=[]):
     """ Concatenate list of batch outputs to single batched outputs."""
     # initialize a new dictionary to hold all outputs
-    dataset_feats, dataset_preds = {}, {}
+    all_feats, all_preds = {}, {}
     for batch_feats, batch_preds in epoch_outputs:
         for key, value in batch_feats.items():
-            if key not in dataset_feats:
-                dataset_feats[key] = []
-            dataset_feats[key].append(value)
+            if key in exclude_keys:
+                continue
+            if key not in all_feats:
+                all_feats[key] = []
+            all_feats[key].append(value)
         for key, value in batch_preds.items():
-            if key not in dataset_preds:
-                dataset_preds[key] = []
-            dataset_preds[key].append(value)
+            if key in exclude_keys:
+                continue
+            if key not in all_preds:
+                all_preds[key] = []
+            all_preds[key].append(value)
 
     # concatenate lists into single tensors if they are tensors or numpy arrays
     def _concat_lists_of_dict(dict_of_lists):
@@ -170,10 +178,10 @@ def concat_dicts_outputs(epoch_outputs):
                 continue
         return dict_of_lists
 
-    dataset_feats = _concat_lists_of_dict(dataset_feats)
-    dataset_preds = _concat_lists_of_dict(dataset_preds)
+    all_feats = _concat_lists_of_dict(all_feats)
+    all_preds = _concat_lists_of_dict(all_preds)
 
-    return dataset_feats, dataset_preds
+    return all_feats, all_preds
 
 
 def flatten_dict(raw_dict):

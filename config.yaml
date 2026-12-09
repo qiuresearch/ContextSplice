@@ -52,7 +52,7 @@ datamodule: # Datamodule + Dataloader + Sampler configs
   predict_shuffle: false
   batch_sampler: null
   num_workers: 4
-  prefetch_factor: 7
+  prefetch_factor: 3
   debug: ${debug}
 litrun:
   seed: 1234
@@ -70,7 +70,7 @@ litrun:
     max_time: "7:00:00:00"  # D:HH:MM:SS
     precision: 32
     max_epochs: 111
-    min_epochs: 3
+    min_epochs: 2
     overfit_batches: 0 # 0 means all batches used
     strategy: auto
     deterministic: false

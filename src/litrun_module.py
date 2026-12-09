@@ -692,7 +692,8 @@ class OmniRunModule(LightningModule):
 
         # concat all batches to two dicts of tensors (feats, preds)
         ilogger.info('Concatenate input and prediction batches...')
-        eval_feats, eval_preds = utils.concat_dicts_outputs(eval_outputs)
+        eval_feats, eval_preds = utils.concat_dicts_outputs(eval_outputs,
+            exclude_keys=['seq', 'seq_onehot', 'cls_odds', 'cls_mask', 'psi_odds', 'psi_mask'])
         del eval_outputs
 
         agg_metrics, sam_metrics = save_eval_results(eval_feats, eval_preds, save_prefix=save_prefix,
@@ -724,7 +725,8 @@ class OmniRunModule(LightningModule):
         )
 
         # concat all batches to two dicts of tensors (batch_feats, preds)
-        input_feats, pred_targets = utils.concat_dicts_outputs(pred_outputs)
+        input_feats, pred_targets = utils.concat_dicts_outputs(pred_outputs,
+            exclude_keys=['seq', 'seq_onehot', 'cls_odds', 'cls_mask', 'psi_odds', 'psi_mask'])
 
         if save_prefix is not None and not self.is_child_process:
             if save_level >= 1 and self.predict_epoch_metrics and len(self.predict_epoch_metrics) > 0:

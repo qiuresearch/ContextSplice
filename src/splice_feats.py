@@ -42,47 +42,116 @@ def reverse_complement(seq):
     return ''.join(complement.get(base, 'N') for base in reversed(seq))
 
 
-def sprinkle_sites_on_sequence(gene_sites, n_classes=4, icol=None, debug=False):
-    """ Convert splice site positions and labels into vectors aligned with the RNA sequence """
+def sprinkle_sites_on_sequence(gene_sites, n_classes=4, sample_idx=None, total_samples=None, debug=False,
+        type2label={'donor': 1, 'acceptor': 2, 'hybrid': 3, 'none': 0, 'null': 0, 'unk': 0, 'unknown': 0}):
+    """ Convert splice site positions and labels into vectors aligned with the RNA sequence
+        Make sure that cls_pos and psi_pos are 0-based!
+        sample_idx: int or array-like, sample index or indices to select from cls_type
+        total_samples: int, total number of samples for the sequence (only necessary when cls_type is empty) (zero for no samples)
+        type2label: dict, mapping from splice site type to classification label
+    """
 
-    seq = gene_sites['seq']
-    # classification labels: 0: no site, 1: donor, 2: acceptor, 3: hybrid
-    seq_cls = np.zeros(len(seq), dtype=int)
-    seq_cls_odds = np.zeros(len(seq), dtype=float)
-    seq_cls_mask = np.zeros(len(seq), dtype=int)
-    # pos is 0-based, pretty slow way to do this
-    for pos, site_type, site_odds in zip(gene_sites['cls_pos'], gene_sites['cls_type'], gene_sites['cls_odds']):
-        if icol is not None:
-            site_type = site_type[icol]
-            site_odds = site_odds[icol]
+    seq_len = len(gene_sites['seq'])
+
+    if len(gene_sites['cls_type']) == 0:
         
-        seq_cls_odds[pos] = site_odds
-        seq_cls_mask[pos] = 1
-        if site_type == 'donor':
-            seq_cls[pos] = 1 # donor
-        elif site_type == 'acceptor':
-            seq_cls[pos] = 2 # acceptor
-        elif site_type == 'hybrid':
-            seq_cls[pos] = 3 # hybrid
-        elif site_type.upper() in ['NONE', 'NULL', 'UNK', 'UNKNOWN']:
-            seq_cls[pos] = 0 # no site
+        if isinstance(sample_idx, (int, np.integer)) or total_samples == 0:
+            seq_cls = np.zeros(seq_len, dtype=int)
+            seq_cls_odds = np.zeros(seq_len, dtype=float)
+            seq_cls_mask = np.ones(seq_len, dtype=int)
+            
+            seq_psi = np.zeros(seq_len, dtype=float)
+            seq_psi_std = np.zeros(seq_len, dtype=float)
+            seq_psi_mask = np.ones(seq_len, dtype=int)
         else:
-            raise ValueError(f"Invalid site type: {site_type}")
+            if total_samples is None:
+                raise ValueError("total_samples must be provided when cls_type is empty!")
+                
+            n_samples = total_samples if sample_idx is None else len(sample_idx)
+            seq_cls = np.zeros((seq_len, n_samples), dtype=int)
+            seq_cls_odds = np.zeros((seq_len, n_samples), dtype=float)
+            seq_cls_mask = np.ones((seq_len, n_samples), dtype=int)
+            
+            seq_psi = np.zeros((seq_len, n_samples), dtype=float)
+            seq_psi_std = np.zeros((seq_len, n_samples), dtype=float)
+            seq_psi_mask = np.ones((seq_len, n_samples), dtype=int)
+    
+    elif isinstance(gene_sites['cls_type'][0], str): # Get the only sample and return cls and psi as 1D arrays
+        if sample_idx is not None and sample_idx != 0:
+            raise ValueError("sample_idx must be 0 or None when cls_type contains one sample only!")
+        
+        seq_cls = np.zeros(seq_len, dtype=int)
+        seq_cls_odds = np.zeros(seq_len, dtype=float)
+        seq_cls_mask = np.ones(seq_len, dtype=int)
+        
+        seq_cls[gene_sites['cls_pos']] = np.array([type2label[site_type.lower()] for site_type in gene_sites['cls_type']])
+        seq_cls_odds[gene_sites['cls_pos']] = gene_sites['cls_odds']
 
-    # psi values (initialize with zeros!)
-    seq_psi = np.zeros(len(seq), dtype=float)
-    seq_psi_std = np.zeros(len(seq), dtype=float)
-    seq_psi_mask = np.zeros(len(seq), dtype=int)
-    # pos is 0-based, pretty slow way to do this
-    for pos, psi, psi_std in zip(gene_sites['psi_pos'], gene_sites['psi'], gene_sites['psi_std']):
-        if icol is not None:
-            psi = psi[icol]
-            psi_std = psi_std[icol]
-        seq_psi[pos] = psi if psi is not None and not np.isnan(psi) else 0.0
-        seq_psi_std[pos] = psi_std
-        seq_psi_mask[pos] = 1
+        seq_psi = np.zeros(seq_len, dtype=float)
+        seq_psi_std = np.zeros(seq_len, dtype=float)
+        seq_psi_mask = np.ones(seq_len, dtype=int)
 
-    return {'seq': seq,
+        seq_psi[gene_sites['psi_pos']] = gene_sites['psi']
+        seq_psi_std[gene_sites['psi_pos']] = gene_sites['psi_std']
+        
+    elif sample_idx is None: # Get all samples and return cls and psi as 2D arrays
+        n_samples = len(gene_sites['cls_type'][0])
+        seq_cls = np.zeros((seq_len, n_samples), dtype=int)
+        seq_cls_odds = np.zeros((seq_len, n_samples), dtype=float)
+        seq_cls_mask = np.ones((seq_len, n_samples), dtype=int)
+
+        seq_cls[gene_sites['cls_pos']] = np.array([[type2label[site_type.lower()] for site_type in site_types] for site_types in gene_sites['cls_type']])
+        seq_cls_odds[gene_sites['cls_pos']] = [np.array(cls_odds) for cls_odds in gene_sites['cls_odds']]
+
+        seq_psi = np.zeros((seq_len, n_samples), dtype=float)
+        seq_psi_std = np.zeros((seq_len, n_samples), dtype=float)
+        seq_psi_mask = np.ones((seq_len, n_samples), dtype=int)
+
+        seq_psi[gene_sites['psi_pos']] = [np.asarray(psi) for psi in gene_sites['psi']]
+        seq_psi_std[gene_sites['psi_pos']] = [np.asarray(psi_std) for psi_std in gene_sites['psi_std']]
+        
+    elif isinstance(sample_idx, (int, np.integer)): # Get one sample and return cls and psi as 1D arrays
+        if sample_idx >= len(gene_sites['cls_type'][0]):
+            raise ValueError("sample_idx is out of range")
+        
+        seq_cls = np.zeros(seq_len, dtype=int)
+        seq_cls_odds = np.zeros(seq_len, dtype=float)
+        seq_cls_mask = np.ones(seq_len, dtype=int)
+        
+        seq_cls[gene_sites['cls_pos']] = np.array([type2label[site_type[sample_idx].lower()] for site_type in gene_sites['cls_type']])
+        seq_cls_odds[gene_sites['cls_pos']] = [cls_odd[sample_idx] for cls_odd in gene_sites['cls_odds']]
+
+        seq_psi = np.zeros(seq_len, dtype=float)
+        seq_psi_std = np.zeros(seq_len, dtype=float)
+        seq_psi_mask = np.ones(seq_len, dtype=int)
+
+        seq_psi[gene_sites['psi_pos']] = [psi[sample_idx] for psi in gene_sites['psi']]
+        seq_psi_std[gene_sites['psi_pos']] = [psi_std[sample_idx] for psi_std in gene_sites['psi_std']]
+
+    else: # Get multiple samples and return cls and psi as 2D arrays
+        if max(sample_idx) >= len(gene_sites['cls_type'][0]):
+            raise ValueError("sample_idx is out of range")
+
+        n_samples = len(sample_idx)
+        seq_cls = np.zeros((seq_len, n_samples), dtype=int)
+        seq_cls_odds = np.zeros((seq_len, n_samples), dtype=float)
+        seq_cls_mask = np.ones((seq_len, n_samples), dtype=int)
+
+        seq_cls[gene_sites['cls_pos']] = np.array([[type2label[site_types[i].lower()] for i in sample_idx] for site_types in gene_sites['cls_type']])
+        seq_cls_odds[gene_sites['cls_pos']] = np.array([[cls_odds[i] for i in sample_idx] for cls_odds in gene_sites['cls_odds']])
+
+        seq_psi = np.zeros((seq_len, n_samples), dtype=float)
+        seq_psi_std = np.zeros((seq_len, n_samples), dtype=float)
+        seq_psi_mask = np.ones((seq_len, n_samples), dtype=int)
+
+        seq_psi[gene_sites['psi_pos']] = np.array([[psi[i] for i in sample_idx] for psi in gene_sites['psi']])
+        seq_psi_std[gene_sites['psi_pos']] = np.array([[psi_std[i] for i in sample_idx] for psi_std in gene_sites['psi_std']])
+
+    seq_psi = np.nan_to_num(seq_psi, nan=0.0)
+    seq_psi_std = np.nan_to_num(seq_psi_std, nan=0.0)
+    seq_cls_odds = np.nan_to_num(seq_cls_odds, nan=0.0)
+
+    return {'seq': gene_sites['seq'],
             'cls': seq_cls if n_classes > 3 else np.clip(seq_cls, 0, n_classes - 1),  # binary classification if n_classes <= 3
             'cls_odds': seq_cls_odds,
             'cls_mask': seq_cls_mask,
@@ -134,6 +203,7 @@ def get_crop_feats_from_single_seq(seq_feat, stochastic_crops=True,
         seq_psi_std = seq_feat['psi_std'].astype(np.float32)
         seq_psi_mask = seq_feat['psi_mask'].astype(np.int32)
     else:
+        print("Missing 'cls' or 'psi' in seq_feat, using default values of ZEROS.")
         seq_cls = np.zeros(seq_len, dtype=np.int64)
         seq_cls_odds = np.zeros(seq_len, dtype=np.float32)
         seq_cls_mask = np.zeros(seq_len, dtype=np.int32)
@@ -169,21 +239,30 @@ def get_crop_feats_from_single_seq(seq_feat, stochastic_crops=True,
         crop_feat['seq'] = 'N' * left_pad + seq[seq_start:seq_end] + 'N' * right_pad
         crop_feat['seq_onehot'] = onehot_encode_CL(crop_feat['seq']).astype(np.float32)  # shape [4, total_size]
 
-        crop_feat['cls'] = np.pad(seq_cls[seq_start:seq_end], (left_pad, right_pad), mode='constant', constant_values=0)
-        crop_feat['cls_odds'] = np.pad(seq_cls_odds[seq_start:seq_end], (left_pad, right_pad), mode='constant', constant_values=0.)
-        crop_feat['cls_mask'] = np.pad(seq_cls_mask[seq_start:seq_end], (left_pad, right_pad), mode='constant', constant_values=-100)
+        pad_widths = ((left_pad, right_pad),) + ((0, 0),) * (seq_cls.ndim - 1)
+        crop_feat['cls'] = np.pad(seq_cls[seq_start:seq_end], pad_widths, mode='constant', constant_values=0)[flank_size:flank_size + crop_size]
+        crop_feat['cls_odds'] = np.pad(seq_cls_odds[seq_start:seq_end], pad_widths, mode='constant', constant_values=0.)[flank_size:flank_size + crop_size]
+        crop_feat['cls_mask'] = np.pad(seq_cls_mask[seq_start:seq_end], pad_widths, mode='constant', constant_values=-100)[flank_size:flank_size + crop_size]
 
-        crop_feat['psi'] = np.pad(seq_psi[seq_start:seq_end], (left_pad, right_pad), mode='constant', constant_values=0.)
-        crop_feat['psi_std'] = np.pad(seq_psi_std[seq_start:seq_end], (left_pad, right_pad), mode='constant', constant_values=0.)
-        crop_feat['psi_mask'] = np.pad(seq_psi_mask[seq_start:seq_end], (left_pad, right_pad), mode='constant', constant_values=-100)
+        crop_feat['psi'] = np.pad(seq_psi[seq_start:seq_end], pad_widths, mode='constant', constant_values=0.)[flank_size:flank_size + crop_size]
+        crop_feat['psi_std'] = np.pad(seq_psi_std[seq_start:seq_end], pad_widths, mode='constant', constant_values=0.)[flank_size:flank_size + crop_size]
+        crop_feat['psi_mask'] = np.pad(seq_psi_mask[seq_start:seq_end], pad_widths, mode='constant', constant_values=-100)[flank_size:flank_size + crop_size]
 
+        if seq_cls.ndim > 1: # move the sequence dimension to the end
+            crop_feat['cls'] = np.moveaxis(crop_feat['cls'], 0, -1)
+            crop_feat['cls_odds'] = np.moveaxis(crop_feat['cls_odds'], 0, -1)
+            crop_feat['cls_mask'] = np.moveaxis(crop_feat['cls_mask'], 0, -1)
+            crop_feat['psi'] = np.moveaxis(crop_feat['psi'], 0, -1)
+            crop_feat['psi_std'] = np.moveaxis(crop_feat['psi_std'], 0, -1)
+            crop_feat['psi_mask'] = np.moveaxis(crop_feat['psi_mask'], 0, -1)
+            
         # target Y only has the middle crop_size region excluding flanks
-        crop_feat['cls'] = crop_feat['cls'][flank_size:flank_size + crop_size]
-        crop_feat['cls_odds'] = crop_feat['cls_odds'][flank_size:flank_size + crop_size]
-        crop_feat['cls_mask'] = crop_feat['cls_mask'][flank_size:flank_size + crop_size] # not used currently
-        crop_feat['psi'] = crop_feat['psi'][flank_size:flank_size + crop_size]
-        crop_feat['psi_std'] = crop_feat['psi_std'][flank_size:flank_size + crop_size]
-        crop_feat['psi_mask'] = crop_feat['psi_mask'][flank_size:flank_size + crop_size] # not used currently
+        # crop_feat['cls'] = crop_feat['cls'][flank_size:flank_size + crop_size]
+        # crop_feat['cls_odds'] = crop_feat['cls_odds'][flank_size:flank_size + crop_size]
+        # crop_feat['cls_mask'] = crop_feat['cls_mask'][flank_size:flank_size + crop_size] # not used currently
+        # crop_feat['psi'] = crop_feat['psi'][flank_size:flank_size + crop_size]
+        # crop_feat['psi_std'] = crop_feat['psi_std'][flank_size:flank_size + crop_size]
+        # crop_feat['psi_mask'] = crop_feat['psi_mask'][flank_size:flank_size + crop_size] # not used currently
 
         # parts of Y labels may be padding if the entire sequence is shorter than crop_size
         # train_feat['crop_mask'] = np.zeros(crop_size, dtype=np.int32)

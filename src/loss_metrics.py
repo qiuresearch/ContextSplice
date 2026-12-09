@@ -249,7 +249,11 @@ def calc_metric(preds, labels, C_dim=1, exclude_dim=None, to_numpy=True, eps=1e-
     else:
         raise ValueError("No cls or cls_logits in preds.")
 
-    cls_label = torch.movedim(F.one_hot(labels['cls'], num_classes=cls_pred.shape[C_dim]), -1, C_dim)
+    cls_label = torch.zeros(
+        (*labels['cls'].shape, cls_pred.shape[C_dim]), dtype=torch.bool, device=labels['cls'].device
+    )
+    cls_label.scatter_(-1, labels['cls'].unsqueeze(-1), True)
+    cls_label = torch.movedim(cls_label, -1, C_dim)
 
     dims_to_sum = _get_remaining_dims(exclude_dim + [C_dim], cls_pred.ndim)
     C_dim_new = _get_dim_index(C_dim, exclude_dim + [C_dim], ndim=cls_pred.ndim)
@@ -257,7 +261,7 @@ def calc_metric(preds, labels, C_dim=1, exclude_dim=None, to_numpy=True, eps=1e-
     # print(cls_pred.shape, cls_label.shape, dims_to_sum)
 
     cls_tp = (cls_pred * cls_label).sum(dim=dims_to_sum)  # (num_classes,) or (B, num_classes)
-    cls_fp = (cls_pred * (1 - cls_label)).sum(dim=dims_to_sum)  # (num_classes,) or (B, num_classes)
+    cls_fp = (cls_pred * ~cls_label).sum(dim=dims_to_sum)  # (num_classes,) or (B, num_classes)
     cls_fn = ((1 - cls_pred) * cls_label).sum(dim=dims_to_sum)  # (num_classes,) or (B, num_classes)
 
     cls_precision = cls_tp / (cls_tp + cls_fp + eps)
@@ -294,7 +298,7 @@ def calc_benchmark(preds, labels, C_dim=1, exclude_dim=None, eps=1e-8):
         labels are the ground truth in the batch_feats
     Args:
         C_dim: the dimension of classes in preds['cls'], default is 1 (B, C, ..., L)
-        exclude_dim: list of dimensions to exclude when computing metrics, e.g., batch dimension
+        exclude_dim: list of dimensions to exclude when computing metrics, e.g., batch dimension for sample-wise metrics
         eps: small value to avoid division by zero
     Returns:
         all_metrics: dict of metrics, each value is a scalar or a numpy array
@@ -320,7 +324,7 @@ def calc_benchmark(preds, labels, C_dim=1, exclude_dim=None, eps=1e-8):
         _, all_metrics = calc_loss(preds, labels, exclude_dim=exclude_dim)
         all_metrics.update(calc_metric(preds, labels, exclude_dim=exclude_dim, to_numpy=True, eps=eps))
 
-        for i in tqdm(range(dim_size), total=dim_size, desc="Calculating per-sample metrics"):
+        for i in tqdm(range(dim_size), total=dim_size, desc=f"Calculating row-wise metrics along excluded dimension: {E_dim}"):
 
             # y_pred = (preds['cls'][i].argmax(dim=0).flatten() > 0.5).to(torch.float32)
             y_pred = preds['cls'].select(dim=E_dim, index=i).select(dim=C_dim, index=-1).flatten()

@@ -347,18 +347,18 @@ def get_gtex_tissue_cols(tissue_types):
     ]
 
     # starting column for each tissue in GTEx dataset 'cls' and 'psi' arrays
-    col_map = {}
+    tissue_col_mapping = {}
     for i, tissue in enumerate(gtex_tissues):
-        col_map[tissue.replace(" ", "").lower()] = i
+        tissue_col_mapping[tissue.replace(" ", "").lower()] = i
 
     tissue_cols = []
     for t in tissue_types:
         t = t.replace(" ", "").lower()
-        if t in col_map:
-            tissue_cols.append(col_map[t])
+        if t in tissue_col_mapping:
+            tissue_cols.append(tissue_col_mapping[t])
         else:
             raise ValueError(
-                f"Invalid tissue_type: {t}. Must be one of {list(col_map.keys())}."
+                f"Invalid tissue_type: {t}. Must be one of {list(tissue_col_mapping.keys())}."
             )
     return tissue_cols
 
@@ -367,17 +367,20 @@ class GeneSitesDataset(Dataset):
     def __init__(
         self,
         genesites_df,
-        num_classes=2,  # Number of splice site class (2: N/Y, 3:N/Donor/Acceptor)
-        epoch_length=None,
+        dataset_type=None,
         tissue_types=None,
+        tissue_mode='single', # 'single' or 'multi'
         tissue_embedding_path=None,
-        dataset_name=None,
-        queue_genecrops=True, # whether to queue all gene crops before sampling the next gene
-        weighted_sampling=None, # 'gene_span',
-        dynamic_weights=True,
+
+        num_classes=2,  # Number of splice site class (2: N/Y, 3:N/Donor/Acceptor)
         min_cls_sites=2,
         min_psi_usage=0.5,
+
+        epoch_length=None,
+        queue_genecrops=True, # whether to queue all gene crops before sampling the next gene
         stratified_sampling=None,
+        weighted_sampling=None, # 'gene_span',
+        dynamic_weights=True,
         sampling_method=None,
         random_seed=42,
         training=True,
@@ -428,24 +431,34 @@ class GeneSitesDataset(Dataset):
         self.epoch_length = len(genesites_df) if epoch_length is None else epoch_length
 
         self.num_classes = num_classes
-        self.dataset_name = dataset_name
+        self.dataset_type = dataset_type
 
-        self.genecrops_queue = [] if queue_genecrops else None
-
+        self.tissue_mode = tissue_mode.upper()
         self.tissue_types = tissue_types
+
+        for _, gene_ds in self.genesites_df.iterrows():
+            if len(gene_ds['cls_type']):
+                self.total_tissues_in_data = 1 if isinstance(gene_ds['cls_type'][0], str) else \
+                                            len(gene_ds['cls_type'][0])
+                break
+
         if self.tissue_types is not None:
             self.tissue_types = [t.lower() for t in self.tissue_types]
             self.tissue_cols = get_gtex_tissue_cols(self.tissue_types)
             if len(self.tissue_cols) != len(self.tissue_types):
                 raise ValueError(f"Some tissue_types are not found: {self.tissue_types}.")
+            if max(self.tissue_cols) >= self.total_tissues_in_data:
+                raise ValueError("Tissue columns exceed the number of tissues in the dataset.")
         else:
-            self.tissue_cols = None
+            self.tissue_cols = list(range(self.total_tissues_in_data))
 
         if tissue_embedding_path:
             ilogger.info(f"Loading tissue embeddings from {tissue_embedding_path}...")
             self.tissue_embeddings = pd.read_csv(tissue_embedding_path, index_col=0)
             self.tissue_embeddings.columns = [str(col).lower().replace(" ", "") for col in self.tissue_embeddings.columns]
 
+            if self.tissue_types is None:
+                raise ValueError("tissue_types must be specified when tissue_embedding_path is provided.")
             for t in self.tissue_types:
                 if t not in self.tissue_embeddings.columns:
                     raise ValueError(f"Tissue type {t} not found in tissue embeddings columns.")
@@ -457,6 +470,7 @@ class GeneSitesDataset(Dataset):
         self.min_psi_usage = min_psi_usage
         self.dynamic_weights = dynamic_weights
 
+        self.genecrops_queue = [] if queue_genecrops else None
         self.stratified_sampling = stratified_sampling
         self.setup_stratified_sampling()  # Initialize stratified sampling if specified
 
@@ -488,6 +502,7 @@ class GeneSitesDataset(Dataset):
             print(f"SpliceDataset summary:")
             print(f"               training: {self.training}")
             print(f"           len(meta_df): {len(self.genesites_df)}")
+            print(f"  total tissues in data: {self.total_tissues_in_data}")
             print(f"           tissue_types: {self.tissue_types}")
             print(f"            tissue_cols: {self.tissue_cols}")
             print(f"      tissue_embeddings: {self.tissue_embeddings.shape if self.tissue_embeddings is not None else None}")
@@ -593,13 +608,22 @@ class GeneSitesDataset(Dataset):
                     idx = np.random.choice(ilocs)
             gene_ds = self.genesites_df.iloc[idx]
 
-            idx_tissue = np.random.randint(len(self.tissue_cols)) if self.tissue_cols else 0
+            if self.tissue_mode in ['SOLO', 'SINGLE', 'RANDOM']:
+                tissue_cols = np.random.choice(self.tissue_cols) if self.tissue_cols else 0
+            elif self.tissue_mode in ['ALL', 'MULTI']:
+                tissue_cols = self.tissue_cols
+            else:
+                print(f"Unknown tissue mode: {self.tissue_mode}, using all tissues.")
+                tissue_cols = list(range(self.total_tissues_in_data))  # Get all tissues
+            
             gene_feat = splice_feats.sprinkle_sites_on_sequence(
                 gene_ds,
                 n_classes=self.num_classes,
-                icol=self.tissue_cols[idx_tissue] if self.tissue_cols else 0,
+                sample_idx=tissue_cols,
+                total_samples=self.total_tissues_in_data,
                 # training=self.training,
             )
+
             crop_feats = splice_feats.get_crop_feats_from_single_seq(
                 gene_feat,
                 stochastic_crops=True,
@@ -608,18 +632,25 @@ class GeneSitesDataset(Dataset):
                 min_cls_sites=self.min_cls_sites,
                 min_psi_usage=self.min_psi_usage,
             )
+            
             if self.sampling_weights is not None and self.dynamic_weights:
                 self.sampling_weights[idx] = len(crop_feats)  # update sampling weight based on number of crops
 
             if len(crop_feats) > 0:
                 if self.tissue_embeddings is not None and self.tissue_types is not None:
-                    tissue_type = self.tissue_types[idx_tissue]
-                    tissue_embedding = self.tissue_embeddings[tissue_type].values.astype(np.float32)
-                    for crop_feat in crop_feats:
-                        crop_feat["reg_context"] = tissue_embedding
+                    if isinstance(tissue_cols, (int, np.integer)):
+                        tissue_type = self.tissue_types[self.tissue_cols.index(tissue_cols)]
+                        tissue_embedding = self.tissue_embeddings[tissue_type].values.astype(np.float32)
+                        for crop_feat in crop_feats:
+                            crop_feat["reg_context"] = tissue_embedding
+                    else:
+                        tissue_types = [self.tissue_types[self.tissue_cols.index(tissue_col)] for tissue_col in tissue_cols]
+                        tissue_embeddings = np.array([self.tissue_embeddings[tissue_type].values.astype(np.float32) for tissue_type in tissue_types])
+                        for crop_feat in crop_feats:
+                            crop_feat["reg_context"] = tissue_embeddings
 
                 sample_feat = crop_feats[0]
-                if self.genecrops_queue is not None:
+                if self.genecrops_queue is not None and len(crop_feats) > 1:
                     self.genecrops_queue.extend(crop_feats[1:])
             else:
                 sample_feat = None

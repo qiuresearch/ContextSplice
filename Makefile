@@ -7,7 +7,7 @@ SHELL := /bin/bash
 MAKEFLAGS += --always-make
 
 # Use ENV_VAR if set, otherwise default to "default_value"
-CONDA_PREFIX?=$(HOME)/miniconda3
+CONDA_PREFIX?=$(HOME)/anaconda3
 CONDA_SH_PATH?=$(CONDA_PREFIX)/etc/profile.d/conda.sh
 CONDA_ENV_NAME?=contextsplice
 
@@ -19,17 +19,21 @@ test_epoch_len=null
 predict_epoch_len=200000
 learning_rate=0.001
 tissue=blood
+itissue=0
+ifold=1
 
 train_batch_size=$(shell mem=$$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1); if [ "$${mem:-0}" -ge 16384 ] 2>/dev/null; then echo 96; else echo 64; fi)
 val_batch_size=$(shell echo $$(( $(train_batch_size) * 2 )))
+test_batch_size=$(shell echo $$(( $(train_batch_size) * 2 )))
 wandb=online
 
 sbatch=false
+sbatch_suffix=
 partition=gpu
 gres=gpu:v100:1
 time=7-00:00:00
 
-help: ## Display this help message
+help: ## Display this help message for available targets and options
 	@echo "Usage: make <target>"
 	@echo
 	@echo "run.py options:"
@@ -39,6 +43,7 @@ help: ## Display this help message
 	@echo -e "  \033[36mpredict_epoch_len\033[0m=<predict_epoch_len> (default: $(predict_epoch_len))"
 	@echo -e "  \033[36mlr\033[0m=<learning_rate> (default: $(learning_rate))"
 	@echo -e "  \033[36mgpus\033[0m=<gpus> e.g., 0,1,2,3 (default: $(gpus))"
+	@echo -e "  \033[36mitissue\033[0m=<itissue> (default: $(itissue))"
 	@echo -e "  \033[36mdebug\033[0m=<true/false> (default: $(debug))"
 	@echo
 	@echo "sbatch options:"
@@ -52,14 +57,20 @@ help: ## Display this help message
 
 sbatch_redirect: ## Redirect the action to sbatch instead of interactive running
 	@if [ -n "$${SLURM_JOB_ID}" ] ; then exit 0 ; fi
-	@GOALOPT="gpus=$(gpus) train_epoch_len=$(train_epoch_len) val_epoch_len=$(val_epoch_len) test_epoch_len=$(test_epoch_len) predict_epoch_len=$(predict_epoch_len) debug=$(debug)"
-	@GOALOPT+=" train_batch_size=$(train_batch_size) val_batch_size=$(val_batch_size) wandb=$(wandb)"
+	@GOALOPT="gpus=$(gpus) train_epoch_len=$(train_epoch_len) val_epoch_len=$(val_epoch_len) test_epoch_len=$(test_epoch_len)"
+	@GOALOPT+=" predict_epoch_len=$(predict_epoch_len) itissue=$(itissue) debug=$(debug)"
+	@GOALOPT+=" train_batch_size=$(train_batch_size) val_batch_size=$(val_batch_size) test_batch_size=$(test_batch_size) wandb=$(wandb)"
 	@if [ "$(sbatch)" = "true" ] ; then \
-		sbatch_file=sbatch ; sbatch_cmds=(echo Starting...) ; \
+		sbatch_file=sbatch ; sbatch_cmds=(echo Running $(MAKECMDGOALS)) ; \
 		for goal in $(MAKECMDGOALS) ; do sbatch_file=$${sbatch_file}_$${goal} ; sbatch_cmds+=(\; make $${goal} $${GOALOPT}) ; done ; \
-		sbatch_brew.sh -p $(partition) -g $(gres) -t $(time) -o "$${sbatch_file}.sh" "$${sbatch_cmds[*]}" ; \
-		echo "Submitting via sbatch ..." ; \
-		sbatch "$${sbatch_file}.sh" ; \
+		sbatch_file=$${sbatch_file}$(sbatch_suffix).sh ; \
+		sbatch_brew.sh -p $(partition) -g $(gres) -t $(time) -o "$${sbatch_file}" "$${sbatch_cmds[*]}" ; \
+		if [ "$$(command -v sbatch)" ] ; then \
+			echo "Submitting via sbatch ..." ; \
+			sbatch "$${sbatch_file}" ; \
+		else \
+			echo "sbatch command not found." ; \
+		fi ; \
 		exit 1 ; \
 	fi
 
@@ -76,6 +87,44 @@ install: ## Install python dependencies under conda environment
 	pip install lightning[extra]
 	conda install -c conda-forge pandas psutil numpy hydra-core omegaconf wandb gputil matplotlib beartype h5py pytables pyarrow -y
 	conda install mappy -c bioconda -y
+
+test_contextsplice_gtex11_cv_sbatch: ## Submit
+	for ((i=1; i<=5; i++)) ; do
+		$(MAKE) test_contextsplice_gtex11_cv ifold=$$i sbatch=true sbatch_suffix=_$$i
+		sleep 1
+	done
+
+test_contextsplice_gtex11_cv: sbatch_redirect ## Train ContextSplice with five-fold tissue CV on GTEx v11 GeneSite dataset
+	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel") #  "Bone Marrow"
+	tissues+=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues+=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	tissues+=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+
+	ckpt_dir=$$(ls -td checkpoints/contextsplice.gtex11.fold$(ifold)_* | head -n 1)
+	ckpt_files=($$(ls $${ckpt_dir}/valoss*.ckpt))
+	ckpt_path=$${ckpt_files[0]}
+
+	for ((i=0; i<$${#tissues[@]}; i++)) ; do
+		tissue=$${tissues[i],,}
+		tissue=$${tissue// /}
+		tissue=$${tissue//,/}
+
+		echo "Testing $${tissue} with checkpoint $${ckpt_path}"
+
+		conda run --no-capture-output --name $(CONDA_ENV_NAME) \
+		python -u run.py stage=test gpus=[$(gpus)] \
+			litrun.resume_from_ckpt=null \
+			datamodule.test_batch_size=$(test_batch_size) \
+			infer.save_prefix=$${ckpt_dir}/gtex11.$${tissue} \
+			infer.save_level=1 infer.eval_dim=null \
+			model.type=contextsplicefilm \
+			model.state_dict_path=null \
+			dataset.type=genesites \
+			dataset.test_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
+			+dataset.tissue_types=[$${tissue}] \
+			+dataset.tissue_embedding_path="data/gtex_v11/gene_logcpm_batcorrected_top128.csv" \
+			debug=$(debug)
+	done
 
 
 train_contextsplice_gtex11_cv: sbatch_redirect ## Train ContextSplice with five-fold tissue CV on GTEx v11 GeneSite dataset
@@ -158,10 +207,12 @@ train_contextsplice_gtex11_monologs: sbatch_redirect ## Train ContextSplice mode
 		dataset.train_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
 		+dataset.tissue_embedding_path="data/gtex_v11/gene_logcpm_batcorrected_top128.csv" \
 		+dataset.tissue_types=[Blood,Brain,Heart,Liver,Testis] \
+		+dataset.tissue_mode=single \
 		datamodule.train_batch_size=$(train_batch_size) \
 		datamodule.val_batch_size=$(val_batch_size) \
 		litrun.resume_from_ckpt=null \
 		debug=$(debug)
+
 
 test_contextsplice_gtex11_all: sbatch_redirect ## Evaluate ContextSplice model trained on GTEx v11 GeneSite dataset
 	ckpt_dir=checkpoints/contextsplice.gtex11.multi_2026-10-25_12-26-12_ig7wdjsk
@@ -187,8 +238,161 @@ test_contextsplice_gtex11_all: sbatch_redirect ## Evaluate ContextSplice model t
 	done
 
 
+test_pangolinmulti_gtex11_cv: sbatch_redirect ## Train ContextSplice with five-fold tissue CV on GTEx v11 GeneSite dataset
+	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel") #  "Bone Marrow"
+	tissues+=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues+=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	tissues+=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+
+	ckpt_dir=$$(ls -td checkpoints/contextsplice.gtex11.fold$(ifold)_* | head -n 1)
+	ckpt_files=($$(ls $${ckpt_dir}/valoss*.ckpt))
+	ckpt_path=$${ckpt_files[0]}
+
+	for ((i=0; i<$${#tissues[@]}; i++)) ; do
+		tissue=$${tissues[i],,}
+		tissue=$${tissue// /}
+		tissue=$${tissue//,/}
+
+		echo "Testing $${tissue} with checkpoint $${ckpt_path}"
+
+		conda run --no-capture-output --name $(CONDA_ENV_NAME) \
+		python -u run.py stage=test gpus=[$(gpus)] \
+			litrun.resume_from_ckpt=null \
+			datamodule.test_batch_size=$(test_batch_size) \
+			infer.save_prefix=$${ckpt_dir}/gtex11.$${tissue} \
+			infer.save_level=1 infer.eval_dim=null \
+			model.type=pangolinmulti \
+			model.state_dict_path=null \
+			dataset.type=genesites \
+			dataset.test_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
+			+dataset.tissue_types=[$${tissue}] \
+			debug=$(debug)
+	done
+
+
+train_pangolinmulti_gtex11_cv: sbatch_redirect ## Train PangolinMulti model on GTEx v11 GeneSite dataset
+	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel") #  "Bone Marrow"
+	tissues+=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues+=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	tissues+=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+
+	folds=("" "" "" "" "")
+	all_tissues=()
+	for ((i=0; i<$${#tissues[@]}; i++)) ; do
+		tissue=$${tissues[i],,}
+		tissue=$${tissue// /}
+		tissue=$${tissue//,/}
+		all_tissues+=("$${tissue}")
+		fold=$$((i % 5))
+		folds[$$fold]+="$${tissue},"
+	done
+
+	for ((fold=0; fold<5; fold++)) ; do
+		val_tissues=$${folds[$$fold]%,}
+		n_tissues=0
+		train_tissues=""
+		for ((i=0; i<$${#all_tissues[@]}; i++)) ; do
+			if (( i % 5 != fold )); then
+				n_tissues=$$((n_tissues + 1))
+				train_tissues+="$${train_tissues:+,}$${all_tissues[i]}"
+			fi
+		done
+		fold_number=$$((fold + 1))
+	
+		conda run --no-capture-output --name $(CONDA_ENV_NAME) \
+		python -u run.py stage=train gpus=[$(gpus)] \
+			run_name=pangolinmulti.gtex11.fold$${fold_number} \
+			infer.save_level=1 infer.eval_dim=null \
+			model.type=pangolinmulti \
+			+model.n_tissues=$${n_tissues} \
+			model.state_dict_path=null \
+			dataset.type=genesites \
+			+dataset.tissue_types=[$${train_tissues}] \
+			+dataset.tissue_mode=multi \
+			dataset.train_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
+			datamodule.train_batch_size=$(train_batch_size) \
+			datamodule.val_batch_size=$(val_batch_size) \
+			litrun.resume_from_ckpt=null \
+			litrun.trainer.max_epochs=111 \
+			debug=$(debug)
+	done
+
+
+train_pangolinmulti_gtex11: sbatch_redirect ## Train PangolinMulti model on GTEx v11 GeneSite dataset
+	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel")
+	tissues+=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues+=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	tissues+=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+
+	tissue_list=""
+	for ((i=0; i<$${#tissues[@]}; i++)) ; do
+		tissue=$${tissues[i],,}
+		tissue=$${tissue// /}
+		tissue=$${tissue//,/}
+		tissue_list="$${tissue_list},$${tissue}"
+	done
+	
+		conda run --no-capture-output --name $(CONDA_ENV_NAME) \
+		python -u run.py stage=train gpus=[$(gpus)] \
+			run_name=pangolinmulti.gtex11.tissue$${#tissues[@]} \
+			infer.save_level=1 infer.eval_dim=null \
+			model.type=pangolinmulti \
+			+model.n_tissues=$${#tissues[@]} \
+			model.state_dict_path=null \
+			dataset.type=genesites \
+			+dataset.tissue_types=[$${tissue_list#,}] \
+			+dataset.tissue_mode=multi \
+			dataset.train_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
+			datamodule.train_batch_size=$(train_batch_size) \
+			datamodule.val_batch_size=$(val_batch_size) \
+			litrun.resume_from_ckpt=null \
+			debug=$(debug)
+
+
+test_pangolinsolo_gtex11_monologs: sbatch_redirect ## Train PangolinSolo model on GTEx v11 GeneSite dataset
+	tissues=("Blood Vessel")
+	tissues+=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")
+	tissues+=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel")
+	tissues+=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
+	tissues+=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
+	
+	tissue=$${tissues[$(itissue)],,}
+	tissue=$${tissue// /}
+	tissue=$${tissue//,/}
+
+	ckpt_dir=$$(ls -td checkpoints/pangolinsolo.gtex11.$${tissue}_* | head -n 1)
+	ckpt_files=($$(ls $${ckpt_dir}/valoss*.ckpt))
+	ckpt_path=$${ckpt_files[0]}
+
+	for ((j=0; j<$${#tissues[@]}; j++)) ; do
+		test_tissue=$${tissues[j],,}
+		test_tissue=$${test_tissue// /}
+		test_tissue=$${test_tissue//,/}		
+
+		conda run --no-capture-output --name $(CONDA_ENV_NAME) \
+		python -u run.py stage=eval gpus=[$(gpus)] \
+			litrun.resume_from_ckpt=$${ckpt_path} \
+			datamodule.test_batch_size=$(test_batch_size) \
+			infer.save_prefix=$${ckpt_dir}/gtex11.$${test_tissue} \
+			infer.save_level=1 infer.eval_dim=null \
+			model.type=pangolinsolo \
+			model.state_dict_path=null \
+			dataset.type=genesites \
+			dataset.test_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
+			+dataset.tissue_types=[$${test_tissue}] \
+			debug=$(debug)
+		wait
+	done
+
+test_pangolinsolo_gtex11_monologs_sbatch: ## Submit PangolinSolo evaluation jobs on GTEx v11 GeneSite dataset
+	for ((i=0; i<30; i++)) ; do
+		$(MAKE) test_pangolinsolo_gtex11_monologs itissue=$$i sbatch=true sbatch_suffix=_$$i
+		sleep 1
+	done
+
+
 train_pangolinsolo_gtex11_monologs: sbatch_redirect ## Train PangolinSolo model on GTEx v11 GeneSite dataset
-	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel" "Bone Marrow")
+	tissues=("Adipose Tissue" "Adrenal Gland" "Bladder" "Blood" "Blood Vessel")
 	tissues=("Brain" "Breast" "Cervix Uteri" "Colon" "Esophagus" "Fallopian Tube" "Heart")
 	tissues=("Kidney" "Liver" "Lung" "Muscle" "Nerve" "Ovary" "Pancreas" "Pituitary" "Prostate")
 	tissues=("Salivary Gland" "Skin" "Small Intestine" "Spleen" "Stomach" "Testis" "Thyroid" "Uterus" "Vagina")

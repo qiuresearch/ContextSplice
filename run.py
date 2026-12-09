@@ -66,8 +66,8 @@ def get_model(model_cfg: DictConfig):
         torch_model = models.Pangolin(L=L, W=W, AR=AR, **model_cfg)
     elif model_cfg.type.upper() == 'PangolinSolo'.upper():
         torch_model = models.PangolinSolo(L=L, W=W, AR=AR, **model_cfg)
-    elif model_cfg.type.upper() == 'PangolinOmni'.upper():
-        torch_model = models.PangolinOmni(L=L, W=W, AR=AR, **model_cfg)
+    elif model_cfg.type.upper() == 'PangolinMulti'.upper():
+        torch_model = models.PangolinMulti(L=L, W=W, AR=AR, **model_cfg)
     elif model_cfg.type.upper() == 'PangolinOmni3'.upper():
         torch_model = models.PangolinOmni3(L=L, W=W, AR=AR, **model_cfg)
     elif model_cfg.type.upper() == 'ContextSpliceFilM'.upper():
@@ -93,64 +93,79 @@ def get_model(model_cfg: DictConfig):
 
 
 def get_datasets(dataset_cfg: DictConfig):
-    """ Prepare training, validation, and prediction datasets."""
+    """ Prepare training, validation, and prediction datasets.
+    Note that predict dataset is used for both testing and prediction, so test_set is never used!
+    """
 
     train_set, val_set, test_set, predict_set = None, None, None, None
     training = dataset_cfg.stage.lower().startswith('train')
     testing = dataset_cfg.stage.lower().startswith(('test', 'eval'))
     predicting = dataset_cfg.stage.lower().startswith('predict')
 
-    if dataset_cfg.type.upper() == 'GeneSites'.upper():
-        meta_df_path = dataset_cfg.train_path
-        ilogger.info(f"Loading metadata from {meta_df_path}")
-        if meta_df_path.endswith('.parquet'):
-            meta_df = pd.read_parquet(meta_df_path)
-        elif meta_df_path.endswith('.pkl'):
-            meta_df = pd.read_pickle(meta_df_path)
+    if dataset_cfg.test_path is not None and dataset_cfg.predict_path is not None:
+        raise ValueError("Both test_path and predict_path are specified in dataset config! Please specify only one of them.")
 
+    if dataset_cfg.type.upper() == 'GeneSites'.upper():
         test_chroms = ['chr1', 'chr3', 'chr5', 'chr7', 'chr9']
         train_chroms = ['chr2', 'chr4', 'chr6', 'chr8', 'chr10',
                         'chr11', 'chr12', 'chr13', 'chr14', 'chr15', 'chr16', 'chr17',
                         'chr18', 'chr19', 'chr20', 'chr21', 'chr22', 'chrX', 'chrY']
 
-        isin_test = meta_df['chrom'].isin(test_chroms)
-        test_df = meta_df[isin_test].reset_index(drop=True)
-        train_val_df = meta_df[~ isin_test].reset_index(drop=True)
-
-        # A poor man's method to split train and val using chrom column for stratification
-        chrom_groups = train_val_df.groupby('chrom')
-        train_list = []
-        val_list = []
-        for chrom, group in chrom_groups:
-            group = group.sort_values(by='len' if 'len' in group.columns else 'gene_span').reset_index(drop=True)
-            val_list.append(group.iloc[::6])
-            train_list.append(group.drop(group.index[::6]))
-            # group = group.sample(frac=1, random_state=42)  # shuffle the group
-            # n_val = max(1, int(len(group) * 0.15))  # at least one sample for validation
-            # val_list.append(group.iloc[:n_val])
-            # train_list.append(group.iloc[n_val:])
-
-        train_df = pd.concat(train_list).reset_index(drop=True)
-        val_df = pd.concat(val_list).reset_index(drop=True)
-
-        # show the sizes of the datasets
-        print(f"Train set size: {len(train_df)} with chroms: {train_df['chrom'].unique()}")
-        print(f"Validation set size: {len(val_df)} with chroms: {val_df['chrom'].unique()}")
-        print(f"Test set size: {len(test_df)} with chroms: {test_df['chrom'].unique()}")
-
-        train_set = datasets.GeneSitesDataset(train_df, epoch_length=dataset_cfg.train_epoch_length, summarize=True, **dataset_cfg)
-        val_dataset_cfg = dict(dataset_cfg)
-        if dataset_cfg.get('val_tissue_types') is not None:
-            val_dataset_cfg['tissue_types'] = dataset_cfg.val_tissue_types
-        val_set = datasets.GeneSitesDataset(val_df, epoch_length=dataset_cfg.val_epoch_length, summarize=False, **val_dataset_cfg)
-        if training and dataset_cfg.test_path:
+        if dataset_cfg.test_path is not None:
+            ilogger.info(f"Loading test_path: {dataset_cfg.test_path}")
             predict_set = datasets.GeneSitesDataset(dataset_cfg.test_path, epoch_length=dataset_cfg.test_epoch_length, summarize=False, **dataset_cfg)
-        elif training and len(test_df) > 0:
-            predict_set = datasets.GeneSitesDataset(test_df, epoch_length=dataset_cfg.test_epoch_length, summarize=False, **dataset_cfg)
-        elif (testing or predicting) and dataset_cfg.predict_path:
+        elif dataset_cfg.predict_path is not None:
+            ilogger.info(f"Loading predict_path: {dataset_cfg.predict_path}")
             predict_set = datasets.GeneSitesDataset(dataset_cfg.predict_path, epoch_length=dataset_cfg.predict_epoch_length, summarize=False, **dataset_cfg)
-        elif (testing or predicting) and len(test_df) > 0:
-            predict_set = datasets.GeneSitesDataset(test_df, epoch_length=dataset_cfg.predict_epoch_length, summarize=False, **dataset_cfg)
+
+        if training or dataset_cfg.train_path is not None:
+            ilogger.info(f"Loading train_path: {dataset_cfg.train_path}")
+            if dataset_cfg.train_path.endswith('.parquet'):
+                meta_df = pd.read_parquet(dataset_cfg.train_path)
+            elif dataset_cfg.train_path.endswith('.pkl'):
+                meta_df = pd.read_pickle(dataset_cfg.train_path)
+
+            isin_test = meta_df['chrom'].isin(test_chroms)
+            test_df = meta_df[isin_test].reset_index(drop=True)
+            train_val_df = meta_df[~ isin_test].reset_index(drop=True)
+
+            if dataset_cfg.val_path is not None:
+                ilogger.info(f"Loading val_path: {dataset_cfg.val_path}")
+                if dataset_cfg.val_path.endswith('.parquet'):
+                    val_df = pd.read_parquet(dataset_cfg.val_path)
+                elif dataset_cfg.val_path.endswith('.pkl'):
+                    val_df = pd.read_pickle(dataset_cfg.val_path)
+                train_df = train_val_df
+            else:
+                # A poor man's method to split train and val using chrom column for stratification
+                chrom_groups = train_val_df.groupby('chrom')
+                train_list = []
+                val_list = []
+                for chrom, group in chrom_groups:
+                    group = group.sort_values(by='len' if 'len' in group.columns else 'gene_span').reset_index(drop=True)
+                    val_list.append(group.iloc[::6])
+                    train_list.append(group.drop(group.index[::6]))
+                    # group = group.sample(frac=1, random_state=42)  # shuffle the group
+                    # n_val = max(1, int(len(group) * 0.15))  # at least one sample for validation
+                    # val_list.append(group.iloc[:n_val])
+                    # train_list.append(group.iloc[n_val:])
+
+                train_df = pd.concat(train_list).reset_index(drop=True)
+                val_df = pd.concat(val_list).reset_index(drop=True)
+
+            # show the sizes of the datasets
+            print(f"Train set size: {len(train_df)} with chroms: {train_df['chrom'].unique()}")
+            print(f"Validation set size: {len(val_df)} with chroms: {val_df['chrom'].unique()}")
+            print(f"Test set (not used) size: {len(test_df)} with chroms: {test_df['chrom'].unique()}")
+
+            train_set = datasets.GeneSitesDataset(train_df, epoch_length=dataset_cfg.train_epoch_length, summarize=True, **dataset_cfg)
+            val_dataset_cfg = dict(dataset_cfg)
+            if dataset_cfg.get('val_tissue_types') is not None:
+                val_dataset_cfg['tissue_types'] = dataset_cfg.val_tissue_types
+            val_set = datasets.GeneSitesDataset(val_df, epoch_length=dataset_cfg.val_epoch_length, summarize=False, **val_dataset_cfg)
+            
+            if len(test_df) > 0 and predict_set is None: # Note again that predict_set is used for both testing and prediction, so test_set is never used!
+                predict_set = datasets.GeneSitesDataset(test_df, epoch_length=dataset_cfg.test_epoch_length, summarize=False, **dataset_cfg)
 
     elif dataset_cfg.type.upper() == 'GeneCrops'.upper():
         train_indices, val_indices = None, None
@@ -334,6 +349,7 @@ def main(main_cfg: DictConfig):
                                            save_level=main_cfg.infer.save_level,
                                            eval_dim=main_cfg.infer.eval_dim,
                                            )            
+            del eval_outputs
             ilogger.info("Eval of predict dataset completed.")
 
         if litdata.val_dataset is not None:
@@ -343,6 +359,7 @@ def main(main_cfg: DictConfig):
                                            save_level=main_cfg.infer.save_level,
                                            eval_dim=main_cfg.infer.eval_dim,
                                            )            
+            del eval_outputs
             ilogger.info("Eval of val. dataset completed.")
 
         litdata.set_predict_dataset(litdata.train_dataset)
@@ -351,6 +368,7 @@ def main(main_cfg: DictConfig):
                                        save_level=main_cfg.infer.save_level,
                                        eval_dim=main_cfg.infer.eval_dim,
                                        )
+        del eval_outputs
         ilogger.info("Eval of train dataset completed.")
 
         return trainer

@@ -39,9 +39,9 @@ class ResBlock(nn.Module):
         return out
 
 
-class SpliceBaseModule(nn.Module):
+class BaseModule(nn.Module):
     def __init__(self, **kwargs):
-        super(SpliceBaseModule, self).__init__()
+        super(BaseModule, self).__init__()
         self.extra_cfg = kwargs
 
     def calc_loss(self, preds, labels):
@@ -137,7 +137,7 @@ class SpliceBaseModule(nn.Module):
         return pred_labels
     
 
-class SpliceSolo(SpliceBaseModule):
+class SpliceSolo(BaseModule):
     """ Only one change from PangolinSolo: output channels increased from 2 to 4 for CLS """
     def __init__(self, L=L, W=W, AR=AR, **kwargs):
         super(SpliceSolo, self).__init__()
@@ -184,7 +184,7 @@ class SpliceSolo(SpliceBaseModule):
         return {'cls_logits': out1, 'psi_logits': out2.squeeze(dim=1)}
 
 
-class ContextSpliceFiLM(SpliceBaseModule):
+class ContextSpliceFiLM(BaseModule):
     """ Multi-layer FiLM: a shared context embedding Z_c (2-layer MLP over the
         regulator vector) is projected per residual block into (gamma_l, beta_l),
         which modulate that block's output: H_l = gamma_l * H_l + beta_l.
@@ -253,75 +253,28 @@ class ContextSpliceFiLM(SpliceBaseModule):
         return {'cls_logits': out1, 
                 'psi_logits': out2.squeeze(dim=1),}
 
-
-class PangolinOmni3(SpliceBaseModule):
-    """ Only one change from PangolinSolo: input channels increased from 4 to 36 """
-    def __init__(self, L, W, AR, **kwargs):
-        super(PangolinOmni3, self).__init__()
+class PangolinMulti(BaseModule):
+    """ Only one change from Pangolin: output one tissue type only """
+    def __init__(self, L, W, AR, n_classes=2, n_tissues=24, **kwargs):
+        super(PangolinMulti, self).__init__()
         self.n_chans = L
         self.conv1 = nn.Conv1d(4, L, 1) # in_channels, out_channels, kernel_size
-        self.conv2 = nn.Conv1d(32, L, 1)
-
-        self.bn1 = nn.BatchNorm1d(L)
-        # self.bn2 = nn.BatchNorm1d(L)
-
         self.skip = nn.Conv1d(L, L, 1)
         self.resblocks, self.convs = nn.ModuleList(), nn.ModuleList()
         for i in range(len(W)):
             self.resblocks.append(ResBlock(L, W[i], AR[i]))
             if (((i + 1) % 4 == 0) or ((i + 1) == len(W))):
                 self.convs.append(nn.Conv1d(L, L, 1))
-        self.conv_last1 = nn.Conv1d(L, 2, 1)
-        self.conv_last2 = nn.Conv1d(L, 1, 1)
+
+        self.n_classes = n_classes
+        self.n_tissues = n_tissues
+        self.conv_class = nn.Conv1d(L, n_classes * n_tissues, 1)
+        self.conv_usage = nn.Conv1d(L, n_tissues, 1)
         self.init_weights()
         
     def init_weights(self):
-        nn.init.constant_(self.conv_last2.weight, 0.0)
-        nn.init.constant_(self.conv_last2.bias, -5.0)
-
-    def forward(self, batch_feats):
-        x = batch_feats['seq_onehot']
-            
-        conv = 0.5 * self.bn1(self.conv1(x[:, :4, :]))
-        conv += 0.5 * F.normalize(self.conv2(x[:, 4:, :]), p=2, dim=1)
-
-        skip = self.skip(conv)
-        j = 0
-        for i in range(len(W)):
-            conv = self.resblocks[i](conv)
-            if (((i + 1) % 4 == 0) or ((i + 1) == len(W))):
-                dense = self.convs[j](conv)
-                j += 1
-                skip = skip + dense
-        #CL = 2 * np.sum(AR * (W - 1))
-        #skip = F.pad(skip, (-CL // 2, -CL // 2))
-        skip = skip[:, :, CL: -CL]
-        out1 = self.conv_last1(skip)
-        out2 = self.conv_last2(skip)
-
-        return {'cls_logits': out1, 
-                'psi_logits': out2.squeeze(dim=1),}
-    
-
-class PangolinOmni(SpliceBaseModule):
-    """ Only one change from PangolinSolo: input channels increased from 4 to 36 """
-    def __init__(self, L, W, AR, **kwargs):
-        super(PangolinOmni, self).__init__()
-        self.n_chans = L
-        self.conv1 = nn.Conv1d(4 + 32, L, 1) # in_channels, out_channels, kernel_size
-        self.skip = nn.Conv1d(L, L, 1)
-        self.resblocks, self.convs = nn.ModuleList(), nn.ModuleList()
-        for i in range(len(W)):
-            self.resblocks.append(ResBlock(L, W[i], AR[i]))
-            if (((i + 1) % 4 == 0) or ((i + 1) == len(W))):
-                self.convs.append(nn.Conv1d(L, L, 1))
-        self.conv_last1 = nn.Conv1d(L, 2, 1)
-        self.conv_last2 = nn.Conv1d(L, 1, 1)
-        self.init_weights()
-        
-    def init_weights(self):
-        nn.init.constant_(self.conv_last2.weight, 0.0)
-        nn.init.constant_(self.conv_last2.bias, -5.0)
+        nn.init.constant_(self.conv_usage.weight, 0.0)
+        nn.init.constant_(self.conv_usage.bias, -5.0)
 
     def forward(self, batch_feats):
         x = batch_feats['seq_onehot']
@@ -338,14 +291,15 @@ class PangolinOmni(SpliceBaseModule):
         #CL = 2 * np.sum(AR * (W - 1))
         #skip = F.pad(skip, (-CL // 2, -CL // 2))
         skip = skip[:, :, CL: -CL]
-        out1 = self.conv_last1(skip)
-        out2 = self.conv_last2(skip)
+        out1 = self.conv_class(skip).reshape(
+            skip.shape[0], self.n_classes, self.n_tissues, skip.shape[2])
+        out2 = self.conv_usage(skip)
 
-        return {'cls_logits': out1, 
-                'psi_logits': out2.squeeze(dim=1),}
-    
+        return {'cls_logits': out1,  # (B, n_classes, n_tissues, crop_size)
+                'psi_logits': out2,} # (B, n_tissues, crop_size)
 
-class PangolinSolo(SpliceBaseModule):
+
+class PangolinSolo(BaseModule):
     """ Only one change from Pangolin: output one tissue type only """
     def __init__(self, L, W, AR, **kwargs):
         super(PangolinSolo, self).__init__()
@@ -387,10 +341,10 @@ class PangolinSolo(SpliceBaseModule):
                 'psi_logits': out2.squeeze(dim=1),}
     
 
-class Pangolin(SpliceBaseModule):
+class PangolinOrig(BaseModule):
     """ Orignal Pangolin model with multiple tissue types """
     def __init__(self, L, W, AR, **kwargs):
-        super(Pangolin, self).__init__()
+        super(PangolinOrig, self).__init__()
         self.n_chans = L
         self.conv1 = nn.Conv1d(4, L, 1) # in_channels, out_channels, kernel_size
         self.skip = nn.Conv1d(L, L, 1)
