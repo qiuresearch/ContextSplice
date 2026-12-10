@@ -505,6 +505,7 @@ class GeneSitesDataset(Dataset):
             print(f"  total tissues in data: {self.total_tissues_in_data}")
             print(f"           tissue_types: {self.tissue_types}")
             print(f"            tissue_cols: {self.tissue_cols}")
+            print(f"            tissue_mode: {self.tissue_mode}")
             print(f"      tissue_embeddings: {self.tissue_embeddings.shape if self.tissue_embeddings is not None else None}")
             print(f"             epoch_size: {self.epoch_length}")
             print(f"            min_quality: {self.min_cls_sites}")

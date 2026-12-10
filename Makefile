@@ -122,6 +122,7 @@ test_contextsplice_gtex11_cv: sbatch_redirect ## Train ContextSplice with five-f
 			dataset.type=genesites \
 			dataset.test_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
 			+dataset.tissue_types=[$${tissue}] \
+			+dataset.tissue_mode=single \
 			+dataset.tissue_embedding_path="data/gtex_v11/gene_logcpm_batcorrected_top128.csv" \
 			debug=$(debug)
 	done
@@ -165,6 +166,7 @@ train_contextsplice_gtex11_cv: sbatch_redirect ## Train ContextSplice with five-
 			+dataset.tissue_types=[$${train_tissues}] \
 			+dataset.val_tissue_types=[$${val_tissues}] \
 			+dataset.tissue_embedding_path="data/gtex_v11/gene_logcpm_batcorrected_top128.csv" \
+			+dataset.tissue_mode=single \
 			dataset.train_path=data/gtex_v11/genesite_cls_psi_monologs.parquet \
 			datamodule.train_batch_size=$(train_batch_size) \
 			datamodule.val_batch_size=$(val_batch_size) \

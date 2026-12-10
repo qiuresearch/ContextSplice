@@ -5,6 +5,21 @@ import pandas as pd
 import seaborn as sns
 
 
+def _add_metadata_title(fig, df):
+    labels = {
+        "model": "Model",
+        "train_dataset": "Training dataset",
+        "eval_dataset": "Evaluation dataset",
+    }
+    details = [
+        f"{label}: {', '.join(map(str, df[column].dropna().unique()))}"
+        for column, label in labels.items()
+        if column in df and df[column].notna().any()
+    ]
+    if details:
+        fig.suptitle(" | ".join(details), fontsize=26)
+
+
 def add_topk_scalar(df, field="topk_accuracy", k0=1.0):
     """Add column '<field>@k0=<k0>' picking the entry for a given k0 from list columns."""
     def pick(row):
@@ -20,23 +35,28 @@ def add_topk_scalar(df, field="topk_accuracy", k0=1.0):
 def plot_cross_tissue_heatmaps(df, metrics, ncols=2, cell=0.38, row="train_subset", **heatmap_kw):
     """Heatmaps of training run (rows, `row` column) vs evaluation subset (columns), one per metric.
 
-    Sorted by descending mean of the first metric; when rows and columns share
-    labels (train tissue == eval tissue) both axes use the same order."""
+    Shared tissue labels are ordered by the descending diagonal value of the
+    first metric; labels without a diagonal value come last. If no labels are
+    shared, each axis is ordered by its mean of the first metric. Heatmap cells
+    are square by default; pass square=False to change this."""
     nrows = -(-len(metrics) // ncols)
     n = df[row].nunique()
     m = df["eval_subset"].nunique()
-    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * (m * cell + 2), nrows * (n * cell + 1.5)), squeeze=False)
-    # order by mean of the first metric, shared by all panels
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * max(m * cell + 2, 8), nrows * (n * cell + 1.5)), squeeze=False)
     ref = df.pivot_table(index=row, columns="eval_subset", values=metrics[0], aggfunc="mean")
     row_score, col_score = ref.mean(axis=1), ref.mean(axis=0)
     if set(row_score.index) & set(col_score.index):
-        # same labels on both axes: use one common order so the diagonal lines up
-        score = pd.concat([row_score, col_score], axis=1).mean(axis=1).sort_values(ascending=False)
+        labels = ref.index.union(ref.columns)
+        score = pd.Series(
+            [ref.at[t, t] if t in ref.index and t in ref.columns else np.nan for t in labels],
+            index=labels,
+        ).sort_values(ascending=False, kind="stable")
         row_order = [t for t in score.index if t in row_score.index]
         col_order = [t for t in score.index if t in col_score.index]
     else:
         row_order = row_score.sort_values(ascending=False).index
         col_order = col_score.sort_values(ascending=False).index
+    heatmap_kw.setdefault("square", True)
     for ax, metric in zip(axes.flat, metrics):
         mat = df.pivot_table(index=row, columns="eval_subset", values=metric, aggfunc="mean")
         mat = mat.loc[row_order, col_order]
@@ -50,7 +70,8 @@ def plot_cross_tissue_heatmaps(df, metrics, ncols=2, cell=0.38, row="train_subse
             colorbar.ax.tick_params(labelsize=22)
     for ax in axes.flat[len(metrics):]:
         ax.axis("off")
-    fig.tight_layout()
+    _add_metadata_title(fig, df)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     return fig
 
 
@@ -66,5 +87,6 @@ def plot_split_metrics(df, metrics, ncols=3, label="train_subset"):
         ax.set(title=metric, xlabel="")
     for ax in axes.flat[len(metrics):]:
         ax.axis("off")
-    fig.tight_layout()
+    _add_metadata_title(fig, df)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     return fig

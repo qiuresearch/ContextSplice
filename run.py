@@ -113,10 +113,10 @@ def get_datasets(dataset_cfg: DictConfig):
 
         if dataset_cfg.test_path is not None:
             ilogger.info(f"Loading test_path: {dataset_cfg.test_path}")
-            predict_set = datasets.GeneSitesDataset(dataset_cfg.test_path, epoch_length=dataset_cfg.test_epoch_length, summarize=False, **dataset_cfg)
+            predict_set = datasets.GeneSitesDataset(dataset_cfg.test_path, epoch_length=dataset_cfg.test_epoch_length, summarize=True, **dataset_cfg)
         elif dataset_cfg.predict_path is not None:
             ilogger.info(f"Loading predict_path: {dataset_cfg.predict_path}")
-            predict_set = datasets.GeneSitesDataset(dataset_cfg.predict_path, epoch_length=dataset_cfg.predict_epoch_length, summarize=False, **dataset_cfg)
+            predict_set = datasets.GeneSitesDataset(dataset_cfg.predict_path, epoch_length=dataset_cfg.predict_epoch_length, summarize=True, **dataset_cfg)
 
         if training or dataset_cfg.train_path is not None:
             ilogger.info(f"Loading train_path: {dataset_cfg.train_path}")
@@ -153,10 +153,9 @@ def get_datasets(dataset_cfg: DictConfig):
                 train_df = pd.concat(train_list).reset_index(drop=True)
                 val_df = pd.concat(val_list).reset_index(drop=True)
 
-            # show the sizes of the datasets
             print(f"Train set size: {len(train_df)} with chroms: {train_df['chrom'].unique()}")
             print(f"Validation set size: {len(val_df)} with chroms: {val_df['chrom'].unique()}")
-            print(f"Test set (not used) size: {len(test_df)} with chroms: {test_df['chrom'].unique()}")
+            print(f"Test set size: {len(test_df)} with chroms: {test_df['chrom'].unique()}")
 
             train_set = datasets.GeneSitesDataset(train_df, epoch_length=dataset_cfg.train_epoch_length, summarize=True, **dataset_cfg)
             val_dataset_cfg = dict(dataset_cfg)
