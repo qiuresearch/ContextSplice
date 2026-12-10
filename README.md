@@ -16,7 +16,7 @@ make install CONDA_ENV_NAME=my_contextsplice
 ```
 
 The Makefile assumes Conda is installed under `~/anaconda3`. If it is installed elsewhere, set `CONDA_PREFIX` to the Conda installation directory (the one containing `etc/profile.d/conda.sh`), for example `make install CONDA_PREFIX=/path/to/anaconda3`. Make targets run commands inside the selected Conda environment, so you do not need to activate it separately.
-```
+
 ## Datasets
 ### Pangolin original data
 [Pangolin_train github repo](https://github.com/tkzeng/Pangolin_train) provides the following intermediate files:
